@@ -13,6 +13,8 @@ import com.google.gson.Gson
 import com.google.gson.JsonObject
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 import java.security.MessageDigest
 
@@ -28,6 +30,31 @@ object UpdateChecker {
 
     private val gson = Gson()
 
+    /** 打开 HTTP 连接：系统设置了代理（Wi-Fi 代理）就走代理，未设置则直连 */
+    private fun openHttp(url: String): HttpURLConnection {
+        val proxy = resolveSystemProxy()
+        return if (proxy != null) {
+            URL(url).openConnection(proxy) as HttpURLConnection
+        } else {
+            URL(url).openConnection(Proxy.NO_PROXY) as HttpURLConnection
+        }
+    }
+
+    /**
+     * 解析系统代理。Android 会把当前网络的全局代理同步到 http.proxyHost/http.proxyPort
+     * 系统属性，读取失败时退回 android.net.Proxy 的默认值查询。未配置返回 null（直连）。
+     */
+    @Suppress("DEPRECATION")
+    private fun resolveSystemProxy(): Proxy? {
+        val host = System.getProperty("http.proxyHost")?.takeIf { it.isNotBlank() }
+            ?: android.net.Proxy.getDefaultHost()?.takeIf { it.isNotBlank() }
+            ?: return null
+        val port = System.getProperty("http.proxyPort")?.toIntOrNull()
+            ?: android.net.Proxy.getDefaultPort()
+        if (port <= 0) return null
+        return Proxy(Proxy.Type.HTTP, InetSocketAddress(host, port))
+    }
+
     /** 一个 release 的关键信息 */
     class ReleaseInfo(
         /** 版本号，如 "4.2"（与 versionName 一致，已去掉可能的前导 v） */
@@ -42,7 +69,7 @@ object UpdateChecker {
 
     /** 查询最新 release；网络失败/无 APK 资产/解析失败返回 null */
     fun fetchLatest(): ReleaseInfo? {
-        val conn = URL(LATEST_API).openConnection() as HttpURLConnection
+        val conn = openHttp(LATEST_API)
         return try {
             conn.connectTimeout = 10_000
             conn.readTimeout = 10_000
@@ -157,7 +184,7 @@ object UpdateChecker {
             file = f
             f.outputStream()
         }
-        val conn = URL(url).openConnection() as HttpURLConnection
+        val conn = openHttp(url)
         var success = false
         try {
             conn.connectTimeout = 10_000
@@ -229,7 +256,7 @@ object UpdateChecker {
      * @return 64 位小写十六进制哈希；网络失败/格式不符返回 null
      */
     fun fetchSha256(url: String): String? {
-        val conn = URL(url).openConnection() as HttpURLConnection
+        val conn = openHttp(url)
         return try {
             conn.connectTimeout = 10_000
             conn.readTimeout = 10_000
