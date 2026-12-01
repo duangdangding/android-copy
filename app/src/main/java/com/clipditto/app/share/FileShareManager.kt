@@ -16,6 +16,7 @@ import com.clipditto.app.sync.BatchFile
 import com.clipditto.app.sync.FsReceiveHandler
 import com.clipditto.app.sync.LanSettings
 import com.clipditto.app.sync.LanSyncManager
+import com.clipditto.app.sync.RecvProgress
 import com.clipditto.app.util.MediaFiles
 import kotlinx.coroutines.runBlocking
 import java.io.File
@@ -128,6 +129,10 @@ object FileShareManager {
     @Volatile
     var batchUiHandler: ((PendingBatch) -> Unit)? = null
 
+    /** 文件共享页在前台时注册的接收进度处理器（接收中面板；同上不得阻塞） */
+    @Volatile
+    var progressUiHandler: ((RecvProgress) -> Unit)? = null
+
     /** 注册进 LanSyncServer 的文件共享处理器（/fs/send 路由回调）；接收常驻，isEnabled 恒为 true */
     private val fsHandler = object : FsReceiveHandler {
         override fun isEnabled(): Boolean = true
@@ -155,6 +160,10 @@ object FileShareManager {
             fromDeviceId: String?, fromDeviceName: String,
             tmpFile: File
         ): String? = persistReceived(fileName, mime, fromDeviceId, fromDeviceName, tmpFile)
+
+        override fun onReceiveProgress(p: RecvProgress) {
+            progressUiHandler?.invoke(p)
+        }
     }
 
     fun init(context: Context) {

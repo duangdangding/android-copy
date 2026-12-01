@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import java.io.BufferedInputStream
 import java.io.EOFException
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.ServerSocket
@@ -55,6 +56,9 @@ interface FsReceiveHandler {
         fromDeviceId: String?, fromDeviceName: String,
         tmpFile: File
     ): String?
+
+    /** 接收进度回调（HTTP 服务线程，不得阻塞）；默认空实现，界面不需要时不管 */
+    fun onReceiveProgress(p: RecvProgress) {}
 }
 
 /**
@@ -264,8 +268,16 @@ class LanSyncServer(
             context.cacheDir,
             "fs_recv_${System.currentTimeMillis()}_${fsTmpSeq.incrementAndGet()}.tmp"
         )
+        val emit = progressEmitter(handler, fileName, fromName, contentLength)
+        var received = 0L
         try {
-            tmp.outputStream().use { out -> copyExactly(input, out, contentLength, decNonce) }
+            emit(0, RecvState.RECEIVING)
+            tmp.outputStream().use { out ->
+                copyExactly(input, out, contentLength, decNonce) { n ->
+                    received = n
+                    emit(n, RecvState.RECEIVING)
+                }
+            }
             // 批量清单已勾选（X-Batch-Id 命中）则免确认，否则逐文件确认
             val batchId = headers["x-batch-id"]
             val accept = if (batchId != null &&
@@ -279,19 +291,27 @@ class LanSyncServer(
             }
             if (!accept) {
                 Log.d(TAG, "文件共享接收被拒/超时：$fileName 来自 $fromName")
+                emit(contentLength, RecvState.REJECTED)
                 respond(output, 409, "application/json", """{"error":"rejected"}""")
                 return
             }
             val saved = handler.persist(fileName, mime, fromId, fromName, tmp)
             if (saved == null) {
                 Log.w(TAG, "文件共享落盘失败：$fileName")
+                emit(contentLength, RecvState.FAILED)
                 respond(output, 500, "application/json", """{"error":"store_failed"}""")
             } else {
                 Log.d(TAG, "文件共享已接收：$fileName -> $saved")
+                emit(contentLength, RecvState.DONE)
                 respond(output, 200, "application/json", """{"ok":1}""")
             }
         } catch (e: EOFException) {
             Log.w(TAG, "文件未传完连接就断了：$fileName")
+            emit(received, RecvState.ABORTED)
+        } catch (e: IOException) {
+            // 对方取消发送/网络中断：按中断处理（连接已死，无法再回错误响应）
+            Log.w(TAG, "文件传输中断：$fileName（${e.message}）")
+            emit(received, RecvState.ABORTED)
         } finally {
             tmp.delete()
         }
@@ -335,8 +355,16 @@ class LanSyncServer(
             context.cacheDir,
             "fs_recv_${System.currentTimeMillis()}_${fsTmpSeq.incrementAndGet()}.tmp"
         )
+        val emit = progressEmitter(handler, fileName, fromName, contentLength)
+        var received = 0L
         try {
-            tmp.outputStream().use { out -> copyExactly(input, out, contentLength, decNonce) }
+            emit(0, RecvState.RECEIVING)
+            tmp.outputStream().use { out ->
+                copyExactly(input, out, contentLength, decNonce) { n ->
+                    received = n
+                    emit(n, RecvState.RECEIVING)
+                }
+            }
             // PC 协议无 mime 字段，按 null 处理；批量清单已勾选（X-Batch-Id 命中）则免确认
             val start = System.currentTimeMillis()
             val batchId = headers["x-batch-id"]
@@ -353,6 +381,7 @@ class LanSyncServer(
                 // 区分用户主动拒绝与 30 秒确认超时（响应对齐 PC 协议格式）
                 val timeout = System.currentTimeMillis() - start >= 25_000
                 Log.d(TAG, "PC 文件接收被拒/超时：$fileName 来自 $fromName")
+                emit(contentLength, RecvState.REJECTED)
                 respond(
                     output, if (timeout) 409 else 403, "application/json",
                     if (timeout) """{"error":"confirm_timeout"}"""
@@ -363,9 +392,11 @@ class LanSyncServer(
             val saved = handler.persist(fileName, null, fromId, fromName, tmp)
             if (saved == null) {
                 Log.w(TAG, "PC 文件落盘失败：$fileName")
+                emit(contentLength, RecvState.FAILED)
                 respond(output, 500, "application/json", """{"error":"store_failed"}""")
             } else {
                 Log.d(TAG, "PC 文件已接收：$fileName -> $saved")
+                emit(contentLength, RecvState.DONE)
                 respond(
                     output, 200, "application/json",
                     """{"result":"ok","savedAs":${gson.toJson(fileName)}}"""
@@ -373,6 +404,11 @@ class LanSyncServer(
             }
         } catch (e: EOFException) {
             Log.w(TAG, "文件未传完连接就断了：$fileName")
+            emit(received, RecvState.ABORTED)
+        } catch (e: IOException) {
+            // 对方取消发送/网络中断：按中断处理（连接已死，无法再回错误响应）
+            Log.w(TAG, "文件传输中断：$fileName（${e.message}）")
+            emit(received, RecvState.ABORTED)
         } finally {
             tmp.delete()
         }
@@ -452,20 +488,24 @@ class LanSyncServer(
      * 精确读取 len 字节到输出流；对端提前断开抛 EOFException。
      * [decNonce] 非空时按 X-Enc（PC 互传 XOR 流加密）边读边解密，密钥 = 本机配对码；
      * carry 缓冲不足 8 字节的尾部，保证每轮解密都从 8 字节对齐的全局偏移开始。
+     * [onBytes] 每轮写完回调累计已写字节数（进度上报用）。
      */
     private fun copyExactly(
-        input: InputStream, out: OutputStream, len: Long, decNonce: Long? = null
+        input: InputStream, out: OutputStream, len: Long, decNonce: Long? = null,
+        onBytes: ((Long) -> Unit)? = null
     ) {
         val buf = ByteArray(64 * 1024)
         var remaining = len
         var carry = ByteArray(0)
         var chunkBase = 0L
+        var writtenTotal = 0L
         while (remaining > 0) {
             val n = input.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
             if (n < 0) throw EOFException("连接中断，文件未传完")
             remaining -= n
             if (decNonce == null) {
                 out.write(buf, 0, n)
+                writtenTotal += n
             } else {
                 val data = carry + buf.copyOf(n)
                 // 未到末尾只处理 8 对齐部分，余下留给下一轮；末尾一块可以不足 8 字节
@@ -476,11 +516,37 @@ class LanSyncServer(
                     )
                     out.write(data, 0, process)
                     chunkBase += (process / 8).toLong()
+                    writtenTotal += process
                 }
                 carry = data.copyOfRange(process, data.size)
             }
+            onBytes?.invoke(writtenTotal)
         }
         out.flush()
+    }
+
+    /**
+     * 接收进度上报（HTTP 服务线程）：RECEIVING 帧按 100ms 节流（最后一帧必发），
+     * 终态帧（DONE/FAILED/ABORTED/REJECTED）必发；回调异常只记日志不影响传输。
+     */
+    private fun progressEmitter(
+        handler: FsReceiveHandler, fileName: String, fromName: String, total: Long
+    ): (Long, Int) -> Unit {
+        val sessionId = "fs_${System.currentTimeMillis()}_${fsTmpSeq.incrementAndGet()}"
+        var lastEmit = 0L
+        return { received, state ->
+            val now = System.nanoTime()
+            if (state != RecvState.RECEIVING || received >= total ||
+                now - lastEmit >= 100_000_000L
+            ) {
+                lastEmit = now
+                runCatching {
+                    handler.onReceiveProgress(
+                        RecvProgress(sessionId, fileName, fromName, received, total, state)
+                    )
+                }.onFailure { Log.w(TAG, "接收进度回调异常: ${it.message}") }
+            }
+        }
     }
 
     private fun handleClips(

@@ -43,6 +43,8 @@ import com.clipditto.app.share.PendingBatch
 import com.clipditto.app.share.PendingTransfer
 import com.clipditto.app.sync.LanSettings
 import com.clipditto.app.sync.LanSyncManager
+import com.clipditto.app.sync.RecvProgress
+import com.clipditto.app.sync.RecvState
 import com.clipditto.app.util.FuzzySearch
 import com.clipditto.app.util.MediaFiles
 import kotlinx.coroutines.Dispatchers
@@ -94,6 +96,24 @@ class FileShareActivity : AppCompatActivity() {
 
     /** 待接收的批量清单（按到达顺序展示，排在单文件之前） */
     private val pendingBatches = LinkedHashMap<String, PendingBatchUi>()
+
+    /** 接收中行：进度数据 + 视图引用（进度帧就地更新，避免全量重建闪烁） */
+    private data class RecvRow(
+        var p: RecvProgress,
+        var bar: ProgressBar? = null,
+        var statusView: TextView? = null
+    )
+
+    /** 接收中列表内容（按到达顺序展示；终态行保留到本次传输汇总弹窗后统一清除） */
+    private val recvRows = LinkedHashMap<String, RecvRow>()
+
+    /** 本次传输突发的结果计数（全部结束弹汇总后清零） */
+    private var recvDone = 0
+    private var recvFailed = 0
+    private var recvAborted = 0
+
+    /** 传输突发结束判定：最后一个终态帧 800ms 后没有新传输，视为「本次全部传输完成」 */
+    private val recvFinishCheck = Runnable { maybeShowRecvSummary() }
 
     // 接收记录多选状态
     private var records: List<TransferRecord> = emptyList()
@@ -221,6 +241,8 @@ class FileShareActivity : AppCompatActivity() {
         // 注册前台确认入口：本页可见时来文件进入待接收列表，不走通知
         FileShareManager.confirmUiHandler = { p -> addPending(p) }
         FileShareManager.batchUiHandler = { p -> addPendingBatch(p) }
+        // 接收进度入口：本页可见时接收中面板逐帧刷新
+        FileShareManager.progressUiHandler = { p -> onRecvProgress(p) }
         // 补投在后台期间到达、只发了通知的请求（点通知进页面 / 手动打开页面都能看到）
         FileShareManager.replayPendingToUi()
         FileShareManager.discovery.queryNow()
@@ -232,11 +254,13 @@ class FileShareActivity : AppCompatActivity() {
         super.onPause()
         FileShareManager.confirmUiHandler = null
         FileShareManager.batchUiHandler = null
+        FileShareManager.progressUiHandler = null
     }
 
     override fun onDestroy() {
-        // 移除待接收列表的倒计时任务，防止 Activity 销毁后回调泄漏
+        // 移除待接收列表的倒计时任务与接收汇总任务，防止 Activity 销毁后回调泄漏
         uiHandler.removeCallbacks(pendingTicker)
+        uiHandler.removeCallbacks(recvFinishCheck)
         super.onDestroy()
     }
 
@@ -440,6 +464,158 @@ class FileShareActivity : AppCompatActivity() {
             respondPendingBatch(b.id, emptyList())
         }
         return item
+    }
+
+    // ---------------- 接收中面板（每文件一条进度） ----------------
+
+    /** 接收进度帧入口（HTTP 服务线程回调，转到主线程） */
+    private fun onRecvProgress(p: RecvProgress) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            // 本帧属于一次新传输，取消挂起的「本次结束」判定
+            uiHandler.removeCallbacks(recvFinishCheck)
+            when (p.state) {
+                RecvState.RECEIVING -> upsertRecvRow(p)
+                RecvState.DONE -> {
+                    recvDone++
+                    finishRecvRow(p, "已完成", R.color.badge_image)
+                }
+                RecvState.FAILED -> {
+                    recvFailed++
+                    finishRecvRow(p, "保存失败", R.color.badge_video)
+                }
+                RecvState.ABORTED -> {
+                    recvAborted++
+                    finishRecvRow(p, "已中断（对方取消或网络断开）", R.color.badge_video)
+                }
+                RecvState.REJECTED -> {
+                    // 本机主动拒收：静默移除，不计入结果
+                    recvRows.remove(p.sessionId)
+                    renderRecvPanel()
+                }
+            }
+            // 终态帧后延迟 800ms 判定本次传输是否全部结束（同批连续文件之间不算结束）
+            if (p.state != RecvState.RECEIVING) {
+                uiHandler.postDelayed(recvFinishCheck, 800)
+            }
+        }
+    }
+
+    /** 新增接收中行或就地刷新进度（只有增删行才全量重建） */
+    private fun upsertRecvRow(p: RecvProgress) {
+        val existing = recvRows[p.sessionId]
+        if (existing == null) {
+            recvRows[p.sessionId] = RecvRow(p)
+            renderRecvPanel()
+            return
+        }
+        existing.p = p
+        val pct = if (p.total > 0) (p.received * 100 / p.total).toInt() else 0
+        existing.bar?.progress = pct
+        existing.statusView?.text =
+            "${FileShareManager.formatSize(p.received)} / ${FileShareManager.formatSize(p.total)}（$pct%）"
+    }
+
+    /** 终态帧：行还在就就地标记结果；行不在（页面中途打开）补建后再标记 */
+    private fun finishRecvRow(p: RecvProgress, status: String, colorRes: Int) {
+        val row = recvRows[p.sessionId]
+        if (row == null) {
+            recvRows[p.sessionId] = RecvRow(p)
+            renderRecvPanel()
+            recvRows[p.sessionId]?.let { markRecvRow(it, status, colorRes) }
+        } else {
+            row.p = p
+            markRecvRow(row, status, colorRes)
+        }
+    }
+
+    private fun markRecvRow(row: RecvRow, status: String, colorRes: Int) {
+        row.bar?.progress = 100
+        row.statusView?.apply {
+            text = status
+            setTextColor(androidx.core.content.ContextCompat.getColor(this@FileShareActivity, colorRes))
+        }
+    }
+
+    /** 重建接收中面板（数据量小；进度帧不走这里，由 upsertRecvRow 就地刷新） */
+    private fun renderRecvPanel() {
+        val panel = findViewById<View>(R.id.recvPanel)
+        val list = findViewById<LinearLayout>(R.id.recvList)
+        panel.visibility = if (recvRows.isEmpty()) View.GONE else View.VISIBLE
+        val receiving = recvRows.values.count { it.p.state == RecvState.RECEIVING }
+        findViewById<TextView>(R.id.tvRecvTitle).text =
+            if (receiving > 0) "文件接收（接收中 $receiving / 共 ${recvRows.size}）"
+            else "文件接收（${recvRows.size}）"
+        list.removeAllViews()
+        for (row in recvRows.values) {
+            val p = row.p
+            val item = layoutInflater.inflate(R.layout.item_fs_receiving, list, false)
+            item.findViewById<TextView>(R.id.tvRecvFileName).text = p.fileName
+            item.findViewById<TextView>(R.id.tvRecvFrom).text =
+                "来自「${p.fromDeviceName}」 · ${FileShareManager.formatSize(p.total)}"
+            val bar = item.findViewById<ProgressBar>(R.id.barReceiving)
+            val statusView = item.findViewById<TextView>(R.id.tvRecvStatus)
+            val pct = if (p.total > 0) (p.received * 100 / p.total).toInt() else 0
+            bar.progress = pct
+            row.bar = bar
+            row.statusView = statusView
+            when (p.state) {
+                RecvState.RECEIVING -> statusView.text =
+                    "${FileShareManager.formatSize(p.received)} / ${FileShareManager.formatSize(p.total)}（$pct%）"
+                RecvState.DONE -> markRecvRow(row, "已完成", R.color.badge_image)
+                RecvState.FAILED -> markRecvRow(row, "保存失败", R.color.badge_video)
+                RecvState.ABORTED -> markRecvRow(row, "已中断（对方取消或网络断开）", R.color.badge_video)
+            }
+            list.addView(item)
+        }
+    }
+
+    /** 突发结束判定：没有接收中的行且本次有结果，则弹汇总窗并清空面板 */
+    private fun maybeShowRecvSummary() {
+        if (recvRows.values.any { it.p.state == RecvState.RECEIVING }) return
+        val total = recvDone + recvFailed + recvAborted
+        if (total == 0) return
+        showRecvResult(recvDone, recvFailed, recvAborted)
+        recvDone = 0
+        recvFailed = 0
+        recvAborted = 0
+        recvRows.clear()
+        renderRecvPanel()
+    }
+
+    /** 接收汇总弹窗：结果计数 + 按钮读秒 10 秒后自动关闭 */
+    private fun showRecvResult(done: Int, failed: Int, aborted: Int) {
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_fs_result, null)
+        val allOk = failed == 0 && aborted == 0
+        view.findViewById<TextView>(R.id.tvFsResultIcon).apply {
+            text = if (allOk) "✓" else "!"
+            backgroundTintList = android.content.res.ColorStateList.valueOf(
+                androidx.core.content.ContextCompat.getColor(
+                    this@FileShareActivity,
+                    if (allOk) R.color.badge_image else R.color.badge_video
+                )
+            )
+        }
+        view.findViewById<TextView>(R.id.tvFsResultTitle).text =
+            if (allOk) "接收完成" else "接收完成（有异常）"
+        view.findViewById<TextView>(R.id.tvFsResultMsg).text = buildString {
+            append("成功 $done 个")
+            if (failed > 0) append("，保存失败 $failed 个")
+            if (aborted > 0) append("，中断 $aborted 个（对方取消或网络断开）")
+        }
+        val dialog = MaterialAlertDialogBuilder(this).setView(view).create()
+        val btn = view.findViewById<Button>(R.id.btnFsResultOk)
+        btn.setOnClickListener { dialog.dismiss() }
+        dialog.show()
+        // 读秒自动关闭；弹窗销毁（含页面退出）时协程随 lifecycleScope 取消
+        lifecycleScope.launch {
+            for (s in 10 downTo 1) {
+                if (!dialog.isShowing) return@launch
+                btn.text = "知道了（$s）"
+                delay(1000)
+            }
+            if (dialog.isShowing) dialog.dismiss()
+        }
     }
 
     // ---------------- 发送 ----------------

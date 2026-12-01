@@ -137,6 +137,39 @@
             android:background="@color/divider" />
     </LinearLayout>
 
+    <!-- 接收中：正在传输的文件，每个文件下方一条进度条 -->
+    <LinearLayout
+        android:id="@+id/recvPanel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tvRecvTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingHorizontal="16dp"
+            android:paddingTop="8dp"
+            android:text="文件接收（0）"
+            android:textColor="@color/text_secondary"
+            android:textSize="13sp" />
+
+        <LinearLayout
+            android:id="@+id/recvList"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingHorizontal="16dp"
+            android:paddingTop="6dp" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginTop="2dp"
+            android:background="@color/divider" />
+    </LinearLayout>
+
     <!-- 在线设备 -->
     <LinearLayout
         android:layout_width="match_parent"
