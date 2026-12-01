@@ -221,6 +221,8 @@ class FileShareActivity : AppCompatActivity() {
         // 注册前台确认入口：本页可见时来文件进入待接收列表，不走通知
         FileShareManager.confirmUiHandler = { p -> addPending(p) }
         FileShareManager.batchUiHandler = { p -> addPendingBatch(p) }
+        // 补投在后台期间到达、只发了通知的请求（点通知进页面 / 手动打开页面都能看到）
+        FileShareManager.replayPendingToUi()
         FileShareManager.discovery.queryNow()
         refreshUi()
         refreshMyInfo()
@@ -320,7 +322,9 @@ class FileShareActivity : AppCompatActivity() {
                 FileShareManager.resolvePending(p.id, false)
                 return@runOnUiThread
             }
-            pendingUis[p.id] = PendingUi(p, System.currentTimeMillis() + 30_000)
+            pendingUis[p.id] = PendingUi(
+                p, p.createdAt + FileShareManager.CONFIRM_TIMEOUT_SEC * 1000
+            )
             renderPending()
             uiHandler.removeCallbacks(pendingTicker)
             uiHandler.postDelayed(pendingTicker, 1_000)
@@ -351,7 +355,9 @@ class FileShareActivity : AppCompatActivity() {
                 FileShareManager.resolvePendingBatch(p.id, emptyList())
                 return@runOnUiThread
             }
-            pendingBatches[p.id] = PendingBatchUi(p, System.currentTimeMillis() + 120_000)
+            pendingBatches[p.id] = PendingBatchUi(
+                p, p.createdAt + FileShareManager.BATCH_CONFIRM_TIMEOUT_SEC * 1000
+            )
             renderPending()
             uiHandler.removeCallbacks(pendingTicker)
             uiHandler.postDelayed(pendingTicker, 1_000)

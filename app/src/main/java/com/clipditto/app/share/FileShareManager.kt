@@ -37,7 +37,9 @@ class PendingTransfer(
     val fromDeviceName: String,
     val fileName: String,
     val fileSize: Long,
-    val mime: String?
+    val mime: String?,
+    /** 请求到达时刻（毫秒）；界面倒计时以此为起点，重投时不重置 */
+    val createdAt: Long = System.currentTimeMillis()
 )
 
 /**
@@ -48,7 +50,9 @@ class PendingBatch(
     val id: String,
     val fromDeviceId: String?,
     val fromDeviceName: String,
-    val files: List<BatchFile>
+    val files: List<BatchFile>,
+    /** 请求到达时刻（毫秒）；界面倒计时以此为起点，重投时不重置 */
+    val createdAt: Long = System.currentTimeMillis()
 )
 
 /**
@@ -62,14 +66,14 @@ object FileShareManager {
 
     private const val TAG = "FileShareManager"
 
-    /** 手动确认等待上限（秒），超时按拒收处理 */
-    private const val CONFIRM_TIMEOUT_SEC = 30L
+    /** 手动确认等待上限（秒），超时按拒收处理；界面倒计时也以此为界 */
+    const val CONFIRM_TIMEOUT_SEC = 30L
 
     /** 「本批都接收」临时免确认时长（毫秒，滑动续期：每自动接收一个文件重新计时） */
     private const val TRUST_BATCH_MS = 10 * 60 * 1000L
 
-    /** 批量清单确认等待上限（秒）：用户要逐个勾选文件，给足两分钟 */
-    private const val BATCH_CONFIRM_TIMEOUT_SEC = 120L
+    /** 批量清单确认等待上限（秒）：用户要逐个勾选文件，给足两分钟；界面倒计时同此 */
+    const val BATCH_CONFIRM_TIMEOUT_SEC = 120L
 
     /** 已勾选批次的保留时长（毫秒）：清单确认后文件传输最长可间隔这么久 */
     private const val BATCH_KEEP_MS = 30 * 60 * 1000L
@@ -85,12 +89,14 @@ object FileShareManager {
         private set
     private var initialized = false
 
-    /** 等待确认的传输：transferId → 等待句柄（fromDeviceId 供「本批都接收」临时免确认） */
+    /** 等待确认的传输：transferId → 等待句柄（fromDeviceId 供「本批都接收」临时免确认；
+     *  保留请求本体，供页面回到前台时重投给待接收列表） */
     private data class Waiter(
         val latch: CountDownLatch,
         val result: AtomicBoolean,
         val notifyId: Int,
-        val fromDeviceId: String?
+        val fromDeviceId: String?,
+        val transfer: PendingTransfer
     )
 
     private val pending = ConcurrentHashMap<String, Waiter>()
@@ -99,12 +105,14 @@ object FileShareManager {
     /** 「本批都接收」临时免确认：deviceId → 最近一次接收时刻（毫秒，10 分钟滑动有效） */
     private val trustedSenders = ConcurrentHashMap<String, Long>()
 
-    /** 等待确认的批量清单：请求 id → 等待句柄（result 为勾选的文件序号；null = 尚未答复） */
+    /** 等待确认的批量清单：请求 id → 等待句柄（result 为勾选的文件序号；null = 尚未答复；
+     *  保留请求本体，供页面回到前台时重投给待接收列表） */
     private data class BatchWaiter(
         val latch: CountDownLatch,
         val result: AtomicReference<List<Int>?>,
         val fileCount: Int,
-        val notifyId: Int
+        val notifyId: Int,
+        val batch: PendingBatch
     )
 
     private val pendingBatches = ConcurrentHashMap<String, BatchWaiter>()
@@ -200,7 +208,7 @@ object FileShareManager {
         val handler = confirmUiHandler
         if (handler != null) {
             // 前台列表路径：不需要通知
-            val w = Waiter(CountDownLatch(1), AtomicBoolean(false), 0, fromDeviceId)
+            val w = Waiter(CountDownLatch(1), AtomicBoolean(false), 0, fromDeviceId, p)
             pending[p.id] = w
             return try {
                 // 列表展示失败（页面已销毁等）时按拒收处理
@@ -217,7 +225,7 @@ object FileShareManager {
         }
         val w = Waiter(
             CountDownLatch(1), AtomicBoolean(false),
-            NOTIFY_BASE + notifySeq.incrementAndGet() % 1000, fromDeviceId
+            NOTIFY_BASE + notifySeq.incrementAndGet() % 1000, fromDeviceId, p
         )
         pending[p.id] = w
         return try {
@@ -292,7 +300,7 @@ object FileShareManager {
         val handler = batchUiHandler
         if (handler != null) {
             // 前台列表路径：逐个勾选
-            val w = BatchWaiter(CountDownLatch(1), AtomicReference(null), files.size, 0)
+            val w = BatchWaiter(CountDownLatch(1), AtomicReference(null), files.size, 0, p)
             pendingBatches[p.id] = w
             return try {
                 // 列表展示失败（页面已销毁等）时按全部拒绝处理
@@ -313,7 +321,7 @@ object FileShareManager {
         }
         val w = BatchWaiter(
             CountDownLatch(1), AtomicReference(null), files.size,
-            NOTIFY_BASE + notifySeq.incrementAndGet() % 1000
+            NOTIFY_BASE + notifySeq.incrementAndGet() % 1000, p
         )
         pendingBatches[p.id] = w
         return try {
@@ -349,6 +357,21 @@ object FileShareManager {
     fun resolveAny(transferId: String, accept: Boolean) {
         if (pending.containsKey(transferId)) resolvePending(transferId, accept)
         else resolvePendingBatchAll(transferId, accept)
+    }
+
+    /**
+     * 页面回到前台注册处理器后调用：把尚未答复的请求重投给待接收列表。
+     * 通知路径创建的请求只在 pending/pendingBatches 表里、到达时未经过 UI 处理器，
+     * 用户点通知进页面后必须补投一次，列表才能显示（界面按 id 去重，重复投不会出两条）。
+     * 重投失败（页面已销毁等）不按拒收处理——等待锁仍由通知按钮或超时兜底。
+     */
+    fun replayPendingToUi() {
+        confirmUiHandler?.let { h ->
+            pending.values.forEach { w -> runCatching { h(w.transfer) } }
+        }
+        batchUiHandler?.let { h ->
+            pendingBatches.values.forEach { w -> runCatching { h(w.batch) } }
+        }
     }
 
     /** 批量清单命中：该文件在已勾选批次内则消耗一条并返回 true（免确认）；批次清空/过期后移除 */
