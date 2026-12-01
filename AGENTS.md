@@ -55,6 +55,7 @@
 - **BuildConfig 依赖**：Shizuku 用户服务用到 `BuildConfig.APPLICATION_ID` / `DEBUG`，已开 `buildConfig true`，不要关。
 - `settings.gradle` 使用 `RepositoriesMode.FAIL_ON_PROJECT_REPOS`——仓库只能在 `settings.gradle` 声明，不要往模块级 build.gradle 加 `repositories`。
 - **服务启停是异步的**：`start`/`stop` 都是发 intent，`isRunning` 要等服务创建/销毁后才变化。UI 按钮点按后立即刷新会读到旧状态，要先按目标状态显示、延迟 ~500ms 再校准（参考 `MainActivity.showListenTargetState`）。
+- **PC 互传文件的 X-Enc 解密**：PC 端对已配对设备的互传 body 会用对方配对码做 XOR 流加密（`X-Enc: 1` + `X-Enc-Nonce` 头，SipHash-1-3 密钥流，8 字节块全局对齐）。`/fs/send` 与 `/recv` 接收时用**本机配对码**解密（`sync/XorTransferCipher.kt`，`copyExactly` 的 carry 保证 8 字节对齐），`/info` 响应带 `xenc: 1` 声明该能力（PC 只对声明支持的对端加密）；声明加密但 nonce 非法回 400，不落密文。算法绑定 Rust `DefaultHasher` 实现细节，PC 端若换哈希算法这里必须同步改。
 
 ## 代码约定
 
@@ -70,6 +71,10 @@
 - `start-shizuku.ps1` / `start-shizuku.bat`：一键为所有 adb 连接设备启动 Shizuku 服务的辅助脚本（开发调试用，非 App 组成部分）。
 - `shizuku-v13.6.0.apk`：调试用的 Shizuku 安装包，勿删。
 - `README.md` / `README.en.md`：用户向说明，功能变更后需同步更新。
+
+## 关联项目
+
+- **PC 端项目（copy-pc）**：`F:\workspace\my\vscode\copy-pc`。需要查看/对照 PC 端代码（如 `/recv` 文件发送协议、relay 中继等）时从这里找。
 
 ## 排障备忘
 

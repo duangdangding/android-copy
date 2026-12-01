@@ -218,6 +218,8 @@ class LanSyncServer(
             addProperty("sharing", settings.sharing)
             // 文件共享接收是否开启（手动输 IP 发送前的探测用）
             addProperty("fs", if (fsHandler?.isEnabled() == true) 1 else 0)
+            // 支持互传文件的 X-Enc 流解密：PC 发送方只对声明该能力的对端加密
+            addProperty("xenc", 1)
             addProperty("version", PROTOCOL_VERSION)
         }
         respond(output, 200, "application/json", gson.toJson(json))
@@ -249,6 +251,13 @@ class LanSyncServer(
         val fromName = headers["x-device-name"]?.let { urlDecode(it) } ?: "未知设备"
         val fromId = headers["x-device-id"]
         val mime = headers["x-mime"]?.let { urlDecode(it) }
+        // PC 端对已配对设备用 X-Enc 流加密；声明加密但 nonce 非法时拒绝，避免密文落盘
+        val (encOn, encNonce) = encHeadersOf(headers)
+        if (encOn && encNonce == null) {
+            respond(output, 400, "application/json", """{"error":"bad_enc_nonce"}""")
+            return
+        }
+        val decNonce = if (encOn) encNonce else null
 
         // 先把 body 完整落到临时文件，再询问用户是否接收（拒绝时不留垃圾）
         val tmp = File(
@@ -256,7 +265,7 @@ class LanSyncServer(
             "fs_recv_${System.currentTimeMillis()}_${fsTmpSeq.incrementAndGet()}.tmp"
         )
         try {
-            tmp.outputStream().use { out -> copyExactly(input, out, contentLength) }
+            tmp.outputStream().use { out -> copyExactly(input, out, contentLength, decNonce) }
             // 批量清单已勾选（X-Batch-Id 命中）则免确认，否则逐文件确认
             val batchId = headers["x-batch-id"]
             val accept = if (batchId != null &&
@@ -313,6 +322,13 @@ class LanSyncServer(
         val fileName = query["name"]?.takeIf { it.isNotBlank() } ?: "接收文件"
         val fromName = headers["x-device-name"]?.let { urlDecode(it) } ?: "未知设备"
         val fromId = headers["x-device-id"]
+        // PC 端对已配对设备用 X-Enc 流加密；声明加密但 nonce 非法时拒绝，避免密文落盘
+        val (encOn, encNonce) = encHeadersOf(headers)
+        if (encOn && encNonce == null) {
+            respond(output, 400, "application/json", """{"error":"bad_enc_nonce"}""")
+            return
+        }
+        val decNonce = if (encOn) encNonce else null
 
         // 先把 body 完整落到临时文件，再询问用户是否接收（拒绝时不留垃圾）
         val tmp = File(
@@ -320,7 +336,7 @@ class LanSyncServer(
             "fs_recv_${System.currentTimeMillis()}_${fsTmpSeq.incrementAndGet()}.tmp"
         )
         try {
-            tmp.outputStream().use { out -> copyExactly(input, out, contentLength) }
+            tmp.outputStream().use { out -> copyExactly(input, out, contentLength, decNonce) }
             // PC 协议无 mime 字段，按 null 处理；批量清单已勾选（X-Batch-Id 命中）则免确认
             val start = System.currentTimeMillis()
             val batchId = headers["x-batch-id"]
@@ -428,14 +444,41 @@ class LanSyncServer(
         respond(output, 200, "application/json", gson.toJson(resp))
     }
 
-    /** 精确读取 len 字节到输出流；对端提前断开抛 EOFException */    private fun copyExactly(input: InputStream, out: OutputStream, len: Long) {
+    /** 解析 X-Enc 头：first = 是否声明加密；second = nonce（仅声明且合法时非空） */
+    private fun encHeadersOf(headers: Map<String, String>): Pair<Boolean, Long?> =
+        (headers["x-enc"] == "1") to headers["x-enc-nonce"]?.toULongOrNull(16)?.toLong()
+
+    /**
+     * 精确读取 len 字节到输出流；对端提前断开抛 EOFException。
+     * [decNonce] 非空时按 X-Enc（PC 互传 XOR 流加密）边读边解密，密钥 = 本机配对码；
+     * carry 缓冲不足 8 字节的尾部，保证每轮解密都从 8 字节对齐的全局偏移开始。
+     */
+    private fun copyExactly(
+        input: InputStream, out: OutputStream, len: Long, decNonce: Long? = null
+    ) {
         val buf = ByteArray(64 * 1024)
         var remaining = len
+        var carry = ByteArray(0)
+        var chunkBase = 0L
         while (remaining > 0) {
             val n = input.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
             if (n < 0) throw EOFException("连接中断，文件未传完")
-            out.write(buf, 0, n)
             remaining -= n
+            if (decNonce == null) {
+                out.write(buf, 0, n)
+            } else {
+                val data = carry + buf.copyOf(n)
+                // 未到末尾只处理 8 对齐部分，余下留给下一轮；末尾一块可以不足 8 字节
+                val process = if (remaining == 0L) data.size else data.size and -8
+                if (process > 0) {
+                    XorTransferCipher.cryptAt(
+                        settings.pairingToken, decNonce, chunkBase, data, 0, process
+                    )
+                    out.write(data, 0, process)
+                    chunkBase += (process / 8).toLong()
+                }
+                carry = data.copyOfRange(process, data.size)
+            }
         }
         out.flush()
     }
