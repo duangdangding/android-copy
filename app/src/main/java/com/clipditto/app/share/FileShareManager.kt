@@ -107,13 +107,15 @@ object FileShareManager {
     private val trustedSenders = ConcurrentHashMap<String, Long>()
 
     /** 等待确认的批量清单：请求 id → 等待句柄（result 为勾选的文件序号；null = 尚未答复；
-     *  保留请求本体，供页面回到前台时重投给待接收列表） */
+     *  保留请求本体，供页面回到前台时重投给待接收列表；
+     *  batchId 为发送方的批次号，对端取消时按它匹配撤销） */
     private data class BatchWaiter(
         val latch: CountDownLatch,
         val result: AtomicReference<List<Int>?>,
         val fileCount: Int,
         val notifyId: Int,
-        val batch: PendingBatch
+        val batch: PendingBatch,
+        val batchId: String
     )
 
     private val pendingBatches = ConcurrentHashMap<String, BatchWaiter>()
@@ -132,6 +134,10 @@ object FileShareManager {
     /** 文件共享页在前台时注册的接收进度处理器（接收中面板；同上不得阻塞） */
     @Volatile
     var progressUiHandler: ((RecvProgress) -> Unit)? = null
+
+    /** 对端取消发送时移除待接收行的回调：参数为 PendingTransfer.id 或批次请求 id（同上不得阻塞） */
+    @Volatile
+    var cancelUiHandler: ((String) -> Unit)? = null
 
     /** 注册进 LanSyncServer 的文件共享处理器（/fs/send 路由回调）；接收常驻，isEnabled 恒为 true */
     private val fsHandler = object : FsReceiveHandler {
@@ -163,6 +169,14 @@ object FileShareManager {
 
         override fun onReceiveProgress(p: RecvProgress) {
             progressUiHandler?.invoke(p)
+        }
+
+        override fun cancelPending(fileName: String, fromDeviceId: String?) {
+            this@FileShareManager.cancelPending(fileName, fromDeviceId)
+        }
+
+        override fun cancelPendingBatch(batchId: String) {
+            this@FileShareManager.cancelPendingBatch(batchId)
         }
     }
 
@@ -254,6 +268,29 @@ object FileShareManager {
         }
     }
 
+    /**
+     * 对端在确认期间取消/断开：撤销匹配（来源设备 + 文件名）的待确认请求，
+     * 移除界面行、关掉通知并释放等待锁（awaitAccept 按拒收返回，服务端随即清理临时文件）。
+     */
+    private fun cancelPending(fileName: String, fromDeviceId: String?) {
+        val w = pending.values.firstOrNull {
+            it.transfer.fromDeviceId == fromDeviceId && it.transfer.fileName == fileName
+        } ?: return
+        Log.d(TAG, "对端取消发送，撤销待确认：$fileName")
+        cancelUiHandler?.invoke(w.transfer.id)
+        resolvePending(w.transfer.id, false)
+        cancelNotification(w.notifyId)
+    }
+
+    /** 对端在批量清单确认期间取消/断开：按发送方 batchId 撤销批次（界面行 + 等待锁 + 通知） */
+    private fun cancelPendingBatch(batchId: String) {
+        val w = pendingBatches.values.firstOrNull { it.batchId == batchId } ?: return
+        Log.d(TAG, "对端取消发送，撤销批量清单：$batchId")
+        cancelUiHandler?.invoke(w.batch.id)
+        resolvePendingBatch(w.batch.id, emptyList())
+        cancelNotification(w.notifyId)
+    }
+
     /** 「本批都接收」：接收该请求，并临时免确认同一设备 10 分钟内的后续文件 */
     fun resolvePendingAndTrust(transferId: String) {
         pending[transferId]?.let {
@@ -278,7 +315,7 @@ object FileShareManager {
         val accepted: List<Int>? = when {
             settings.autoReceive -> files.indices.toList()
             isTrustedNow(fromDeviceId) -> files.indices.toList()
-            else -> askBatchAccept(files, fromDeviceId, fromDeviceName)
+            else -> askBatchAccept(batchId, files, fromDeviceId, fromDeviceName)
         }
         if (!accepted.isNullOrEmpty()) {
             batchAccepts[batchId] =
@@ -302,6 +339,7 @@ object FileShareManager {
     }
 
     private fun askBatchAccept(
+        batchId: String,
         files: List<BatchFile>,
         fromDeviceId: String?, fromDeviceName: String
     ): List<Int>? {
@@ -309,7 +347,9 @@ object FileShareManager {
         val handler = batchUiHandler
         if (handler != null) {
             // 前台列表路径：逐个勾选
-            val w = BatchWaiter(CountDownLatch(1), AtomicReference(null), files.size, 0, p)
+            val w = BatchWaiter(
+                CountDownLatch(1), AtomicReference(null), files.size, 0, p, batchId
+            )
             pendingBatches[p.id] = w
             return try {
                 // 列表展示失败（页面已销毁等）时按全部拒绝处理
@@ -330,7 +370,7 @@ object FileShareManager {
         }
         val w = BatchWaiter(
             CountDownLatch(1), AtomicReference(null), files.size,
-            NOTIFY_BASE + notifySeq.incrementAndGet() % 1000, p
+            NOTIFY_BASE + notifySeq.incrementAndGet() % 1000, p, batchId
         )
         pendingBatches[p.id] = w
         return try {

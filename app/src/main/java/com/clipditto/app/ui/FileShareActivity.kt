@@ -243,6 +243,8 @@ class FileShareActivity : AppCompatActivity() {
         FileShareManager.batchUiHandler = { p -> addPendingBatch(p) }
         // 接收进度入口：本页可见时接收中面板逐帧刷新
         FileShareManager.progressUiHandler = { p -> onRecvProgress(p) }
+        // 对方取消发送入口：移除对应待接收行并提示
+        FileShareManager.cancelUiHandler = { id -> onCancelPending(id) }
         // 补投在后台期间到达、只发了通知的请求（点通知进页面 / 手动打开页面都能看到）
         FileShareManager.replayPendingToUi()
         FileShareManager.discovery.queryNow()
@@ -255,6 +257,7 @@ class FileShareActivity : AppCompatActivity() {
         FileShareManager.confirmUiHandler = null
         FileShareManager.batchUiHandler = null
         FileShareManager.progressUiHandler = null
+        FileShareManager.cancelUiHandler = null
     }
 
     override fun onDestroy() {
@@ -393,6 +396,19 @@ class FileShareActivity : AppCompatActivity() {
         pendingBatches.remove(id)
         renderPending()
         FileShareManager.resolvePendingBatch(id, accepted)
+    }
+
+    /** 对方在确认期间取消发送（服务线程回调，转主线程）：移除对应待接收行并提示 */
+    private fun onCancelPending(id: String) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val removedSingle = pendingUis.remove(id) != null
+            val removedBatch = pendingBatches.remove(id) != null
+            if (removedSingle || removedBatch) {
+                renderPending()
+                Toast.makeText(this, "对方已取消发送", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     /** 重建待接收列表（数据量小，全量重建即可；倒计时由 ticker 每秒更新） */

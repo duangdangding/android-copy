@@ -16,10 +16,15 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 /** 批量清单里的一个待收文件 */
 data class BatchFile(val name: String, val size: Long)
@@ -59,6 +64,12 @@ interface FsReceiveHandler {
 
     /** 接收进度回调（HTTP 服务线程，不得阻塞）；默认空实现，界面不需要时不管 */
     fun onReceiveProgress(p: RecvProgress) {}
+
+    /** 对端在确认期间取消/断开：撤销对应单文件待确认请求（含界面行）；默认空实现 */
+    fun cancelPending(fileName: String, fromDeviceId: String?) {}
+
+    /** 对端在批量清单确认期间取消/断开：撤销对应批次（含界面行）；默认空实现 */
+    fun cancelPendingBatch(batchId: String) {}
 }
 
 /**
@@ -180,10 +191,10 @@ class LanSyncServer(
             }
 
             when {
-                method == "POST" && path == "/fs/send" -> handleFsSend(input, output, headers)
+                method == "POST" && path == "/fs/send" -> handleFsSend(c, input, output, headers)
                 method == "POST" && path == "/recv" ->
-                    handleFsRecv(input, output, headers, query)
-                method == "POST" && path == "/batch" -> handleFsBatch(input, output, headers)
+                    handleFsRecv(c, input, output, headers, query)
+                method == "POST" && path == "/batch" -> handleFsBatch(c, input, output, headers)
                 method == "POST" -> respond(output, 404, "text/plain", "Not Found")
                 else -> when (path) {
                     "/info" -> handleInfo(output, headers)
@@ -236,6 +247,7 @@ class LanSyncServer(
      * 接收则落盘入库回 200，拒绝/超时回 409，未开启接收回 403。
      */
     private fun handleFsSend(
+        client: Socket,
         input: BufferedInputStream,
         output: OutputStream,
         headers: Map<String, String>
@@ -285,9 +297,20 @@ class LanSyncServer(
             ) {
                 true
             } else {
-                runCatching {
-                    handler.awaitAccept(fileName, tmp.length(), mime, fromId, fromName)
-                }.getOrDefault(false)
+                // 等待确认期间监视对端：对方取消发送（断开连接）即撤销待确认，不再干等倒计时
+                val (peerGone, answer) = awaitWithPeerWatch(client, input, {
+                    runCatching {
+                        handler.awaitAccept(fileName, tmp.length(), mime, fromId, fromName)
+                    }.getOrDefault(false)
+                }) {
+                    handler.cancelPending(fileName, fromId)
+                }
+                if (peerGone) {
+                    Log.d(TAG, "对方在确认期间取消发送：$fileName 来自 $fromName")
+                    emit(contentLength, RecvState.ABORTED)
+                    return
+                }
+                answer == true
             }
             if (!accept) {
                 Log.d(TAG, "文件共享接收被拒/超时：$fileName 来自 $fromName")
@@ -323,6 +346,7 @@ class LanSyncServer(
      * 响应格式与 PC 端保持一致。size 参数仅供参考，以 Content-Length 为准。
      */
     private fun handleFsRecv(
+        client: Socket,
         input: BufferedInputStream,
         output: OutputStream,
         headers: Map<String, String>,
@@ -373,9 +397,20 @@ class LanSyncServer(
             ) {
                 true
             } else {
-                runCatching {
-                    handler.awaitAccept(fileName, tmp.length(), null, fromId, fromName)
-                }.getOrDefault(false)
+                // 等待确认期间监视对端：对方取消发送（断开连接）即撤销待确认，不再干等倒计时
+                val (peerGone, answer) = awaitWithPeerWatch(client, input, {
+                    runCatching {
+                        handler.awaitAccept(fileName, tmp.length(), null, fromId, fromName)
+                    }.getOrDefault(false)
+                }) {
+                    handler.cancelPending(fileName, fromId)
+                }
+                if (peerGone) {
+                    Log.d(TAG, "对方在确认期间取消发送：$fileName 来自 $fromName")
+                    emit(contentLength, RecvState.ABORTED)
+                    return
+                }
+                answer == true
             }
             if (!accept) {
                 // 区分用户主动拒绝与 30 秒确认超时（响应对齐 PC 协议格式）
@@ -420,6 +455,7 @@ class LanSyncServer(
      * 120 秒未操作返回 409。旧版无此端点（404），发送方回退逐文件发送。
      */
     private fun handleFsBatch(
+        client: Socket,
         input: BufferedInputStream,
         output: OutputStream,
         headers: Map<String, String>
@@ -462,9 +498,18 @@ class LanSyncServer(
         }
         val fromName = headers["x-device-name"]?.let { urlDecode(it) } ?: "未知设备"
         val fromId = headers["x-device-id"]
-        val accepted = runCatching {
-            handler.awaitBatchAccept(batchId, files, fromId, fromName)
-        }.getOrNull()
+        // 等待勾选期间监视对端：对方取消发送（断开连接）即撤销批次，不再干等倒计时
+        val (peerGone, accepted) = awaitWithPeerWatch(client, input, {
+            runCatching {
+                handler.awaitBatchAccept(batchId, files, fromId, fromName)
+            }.getOrNull()
+        }) {
+            handler.cancelPendingBatch(batchId)
+        }
+        if (peerGone) {
+            Log.d(TAG, "对方在批量确认期间取消发送：${files.size} 个文件来自 $fromName")
+            return
+        }
         if (accepted == null) {
             Log.d(TAG, "批量清单确认超时：${files.size} 个文件来自 $fromName")
             respond(output, 409, "application/json", """{"error":"confirm_timeout"}""")
@@ -483,6 +528,46 @@ class LanSyncServer(
     /** 解析 X-Enc 头：first = 是否声明加密；second = nonce（仅声明且合法时非空） */
     private fun encHeadersOf(headers: Map<String, String>): Pair<Boolean, Long?> =
         (headers["x-enc"] == "1") to headers["x-enc-nonce"]?.toULongOrNull(16)?.toLong()
+
+    /**
+     * 在等待用户确认期间监视对端连接：确认阶段对端不会再发数据、只在等响应，
+     * 读返回 -1 或抛异常即为对端取消/断开——回调 [onPeerGone] 撤销待确认并立即返回
+     * （first = true），界面不用干等倒计时；读超时说明对端还在等，继续监视。
+     * [await] 在守护线程里执行（确认等待可能长达 30/120 秒）。
+     */
+    private fun <T> awaitWithPeerWatch(
+        client: Socket,
+        input: BufferedInputStream,
+        await: () -> T,
+        onPeerGone: () -> Unit
+    ): Pair<Boolean, T?> {
+        val done = CountDownLatch(1)
+        val ref = AtomicReference<T?>()
+        thread(isDaemon = true) {
+            ref.set(await())
+            done.countDown()
+        }
+        while (done.count > 0) {
+            try {
+                client.soTimeout = 300
+                val b = input.read()
+                if (b == -1) break  // 对端关闭连接
+                // 意外数据（协议上不会有）直接丢弃，继续监视
+            } catch (e: SocketTimeoutException) {
+                // 对端仍在等响应：继续监视（300ms 一轮，用户答复后下一轮即退出）
+            } catch (e: IOException) {
+                break  // 对端断开
+            }
+        }
+        return if (done.count > 0) {
+            // 对端已断开：撤销待确认（等待锁随之释放，await 线程很快退出）
+            runCatching { onPeerGone() }
+            done.await(2, TimeUnit.SECONDS)
+            true to null
+        } else {
+            false to ref.get()
+        }
+    }
 
     /**
      * 精确读取 len 字节到输出流；对端提前断开抛 EOFException。

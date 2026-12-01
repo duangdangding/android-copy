@@ -57,6 +57,7 @@
 - **服务启停是异步的**：`start`/`stop` 都是发 intent，`isRunning` 要等服务创建/销毁后才变化。UI 按钮点按后立即刷新会读到旧状态，要先按目标状态显示、延迟 ~500ms 再校准（参考 `MainActivity.showListenTargetState`）。
 - **PC 互传文件的 X-Enc 解密**：PC 端对已配对设备的互传 body 会用对方配对码做 XOR 流加密（`X-Enc: 1` + `X-Enc-Nonce` 头，SipHash-1-3 密钥流，8 字节块全局对齐）。`/fs/send` 与 `/recv` 接收时用**本机配对码**解密（`sync/XorTransferCipher.kt`，`copyExactly` 的 carry 保证 8 字节对齐），`/info` 响应带 `xenc: 1` 声明该能力（PC 只对声明支持的对端加密）；声明加密但 nonce 非法回 400，不落密文。算法绑定 Rust `DefaultHasher` 实现细节，PC 端若换哈希算法这里必须同步改。
 - **文件共享接收进度**：`LanSyncServer` 边收边经 `FsReceiveHandler.onReceiveProgress`（`sync/RecvProgress.kt`）上报——RECEIVING 帧 100ms 节流、终态帧（DONE/FAILED/ABORTED/REJECTED）必发；`FileShareManager.progressUiHandler` 转发到文件共享页「接收中」面板（每文件下方一条进度条）。对方取消/断网时 `copyExactly` 抛 EOF/IOException → 标 ABORTED 并在面板显示「已中断」。页面在最后一个终态帧 800ms 后无新传输视为本次结束，弹 10 秒自动关闭的汇总窗并清面板。
+- **确认期间的对端取消监视**：body 落临时文件后才等用户确认（30/120 秒），这期间服务线程不读 socket，对方取消发送（断开连接）本来感知不到。`awaitWithPeerWatch` 在等待确认时用 300ms 读超时轮询对端连接，断开即回调 `FsReceiveHandler.cancelPending/cancelPendingBatch` 撤销待确认（`FileShareManager.cancelUiHandler` 移除待接收行、释放等待锁），并按 ABORTED 上报进度。批量等待句柄 BatchWaiter 存发送方 batchId 供撤销匹配。
 
 ## 代码约定
 
