@@ -179,12 +179,15 @@ class MainActivity : AppCompatActivity() {
         btnListen.setOnClickListener { toggleListen() }
         btnBall.setOnClickListener { toggleBall() }
         // 无障碍开启入口已合并到顶部状态栏（tvStatus 点我开启）；
-        // Shizuku / 设备同步 / 删除 / 备份 / 导入 / 设置 / 关于 收进 Toolbar 菜单
+        // Shizuku / 设备同步 / 文件传输 / 删除 / 备份 / 导入 / 设置 / 关于 收进 Toolbar 菜单
         findViewById<MaterialToolbar>(R.id.toolbar).setOnMenuItemClickListener { menuItem ->
             when (menuItem.itemId) {
                 R.id.action_shizuku -> { onShizukuClick(); true }
                 R.id.action_devices -> {
                     startActivity(Intent(this, DevicesActivity::class.java)); true
+                }
+                R.id.action_file_share -> {
+                    startActivity(Intent(this, FileShareActivity::class.java)); true
                 }
                 R.id.action_delete_range -> { showDeleteRangeDialog(); true }
                 R.id.action_backup -> { onBackupClick(); true }

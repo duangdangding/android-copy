@@ -14,6 +14,11 @@
         android:title="设备同步" />
 
     <item
+        android:id="@+id/action_file_share"
+        android:menuCategory="container"
+        android:title="文件传输" />
+
+    <item
         android:id="@+id/action_delete_range"
         android:menuCategory="container"
         android:title="按时间删除" />
