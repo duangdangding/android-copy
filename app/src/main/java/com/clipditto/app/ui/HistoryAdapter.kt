@@ -12,6 +12,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
@@ -33,6 +34,8 @@ import java.util.Locale
 class HistoryAdapter(
     private val onClick: (ClipItem) -> Unit,
     private val onLongClick: (ClipItem) -> Unit,
+    /** 选中数量变化时刷新多选操作栏 */
+    private val onSelectionChanged: (Int) -> Unit = {},
     /** 点击「打开」按钮打开网址后的回调（悬浮面板用于收起列表） */
     private val onOpenUrl: (() -> Unit)? = null
 ) : ListAdapter<ClipItem, HistoryAdapter.VH>(DIFF) {
@@ -142,6 +145,50 @@ class HistoryAdapter(
     /** 供滑动操作按位置取条目 */
     fun itemAt(position: Int): ClipItem = getItem(position)
 
+    /** LinkedHashSet 保留用户勾选顺序，合并文字也按此顺序排列。 */
+    private val selectedIds = LinkedHashSet<Long>()
+
+    val hasSelection: Boolean
+        get() = selectedIds.isNotEmpty()
+
+    /** 从完整记录中取出已选项；搜索隐藏的记录仍保持选中。 */
+    fun selectedItems(allItems: List<ClipItem>): List<ClipItem> {
+        val byId = allItems.associateBy { it.id }
+        return selectedIds.mapNotNull { byId[it] }
+    }
+
+    /** 清除已被删除的 id，避免操作栏计数包含不存在的记录。 */
+    fun pruneSelection(allItems: List<ClipItem>) {
+        val validIds = allItems.asSequence().map { it.id }.toSet()
+        if (selectedIds.retainAll(validIds)) {
+            notifyDataSetChanged()
+            onSelectionChanged(selectedIds.size)
+        }
+    }
+
+    fun clearSelection() {
+        if (selectedIds.isEmpty()) return
+        selectedIds.clear()
+        notifyDataSetChanged()
+        onSelectionChanged(0)
+    }
+
+    /** 全选当前筛选结果，不影响此前在其他搜索条件下勾选的记录。 */
+    fun selectAllVisible() {
+        val oldSize = selectedIds.size
+        selectedIds.addAll(currentList.map { it.id })
+        if (selectedIds.size != oldSize) {
+            notifyDataSetChanged()
+            onSelectionChanged(selectedIds.size)
+        }
+    }
+
+    private fun toggleSelection(item: ClipItem, position: Int) {
+        if (!selectedIds.add(item.id)) selectedIds.remove(item.id)
+        if (position != RecyclerView.NO_POSITION) notifyItemChanged(position)
+        onSelectionChanged(selectedIds.size)
+    }
+
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
         val view = LayoutInflater.from(parent.context).inflate(R.layout.item_clip, parent, false)
         return VH(view)
@@ -169,13 +216,29 @@ class HistoryAdapter(
                 ContextCompat.getColor(holder.itemView.context, badgeColor)
             )
         }
-        // 卡片底色：收藏浅金，普通用卡片语义色（深浅色/动态取色自适应）；涟漪走卡片 foreground
-        (holder.itemView as MaterialCardView).setCardBackgroundColor(
+        // 选中态优先于收藏底色，并加主色描边，让批量操作对象一目了然。
+        val selected = item.id in selectedIds
+        val card = holder.itemView as MaterialCardView
+        card.setCardBackgroundColor(
             ContextCompat.getColor(
                 holder.itemView.context,
-                if (item.favorite) R.color.item_bg_fav else R.color.card_surface
+                when {
+                    selected -> R.color.item_bg_selected
+                    item.favorite -> R.color.item_bg_fav
+                    else -> R.color.card_surface
+                }
             )
         )
+        card.strokeColor = ContextCompat.getColor(holder.itemView.context, R.color.md_primary)
+        card.strokeWidth = if (selected) {
+            (2 * holder.itemView.resources.displayMetrics.density).toInt()
+        } else 0
+        holder.select.setOnClickListener(null)
+        holder.select.isChecked = selected
+        holder.select.contentDescription = if (selected) "取消选择这条记录" else "选择这条记录"
+        holder.select.setOnClickListener {
+            toggleSelection(item, holder.bindingAdapterPosition)
+        }
         holder.content.text = highlightMatches(item.text ?: "(无预览)", holder.itemView)
         holder.time.text = timeFormat.format(Date(item.timestamp))
 
@@ -216,7 +279,10 @@ class HistoryAdapter(
         // 识别顺序：文字口令特征 > 来源包名反推 > 网址（逻辑与详情弹窗共用）
         ItemActionButtons.bind(holder.openUrl, holder.openAlt, holder.openBrowser, item, onOpenUrl)
 
-        holder.itemView.setOnClickListener { onClick(item) }
+        holder.itemView.setOnClickListener {
+            if (hasSelection) toggleSelection(item, holder.bindingAdapterPosition)
+            else onClick(item)
+        }
         holder.itemView.setOnLongClickListener {
             // 长按触感反馈（设置里可关），主界面与悬浮面板共用
             Haptics.longPress(holder.itemView.context, holder.itemView)
@@ -230,6 +296,7 @@ class HistoryAdapter(
         val content: TextView = view.findViewById(R.id.tvContent)
         val time: TextView = view.findViewById(R.id.tvTime)
         val thumb: ImageView = view.findViewById(R.id.ivThumb)
+        val select: CheckBox = view.findViewById(R.id.cbSelect)
         val openUrl: Button = view.findViewById(R.id.btnOpenUrl)
         val openAlt: Button = view.findViewById(R.id.btnOpenAlt)
         val openBrowser: Button = view.findViewById(R.id.btnOpenBrowser)

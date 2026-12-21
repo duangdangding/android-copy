@@ -74,6 +74,8 @@
         android:paddingVertical="8dp"
         android:textSize="14sp" />
 
+    <include layout="@layout/view_selection_bar" />
+
     <TextView
         android:id="@+id/tvPanelEmpty"
         android:layout_width="match_parent"

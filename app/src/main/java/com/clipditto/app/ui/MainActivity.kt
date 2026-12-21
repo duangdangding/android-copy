@@ -73,6 +73,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvEmpty: TextView
     private lateinit var btnListen: MaterialButton
     private lateinit var btnBall: MaterialButton
+    private lateinit var selectionBar: View
+    private lateinit var tvSelectionCount: TextView
+    private lateinit var btnBatchMerge: MaterialButton
+    private lateinit var btnBatchPin: MaterialButton
 
     private var allClips: List<ClipItem> = emptyList()
     private var query: String = ""
@@ -120,10 +124,16 @@ class MainActivity : AppCompatActivity() {
         tvEmpty = findViewById(R.id.tvEmpty)
         btnListen = findViewById(R.id.btnToggleListen)
         btnBall = findViewById(R.id.btnToggleBall)
+        selectionBar = findViewById(R.id.selectionBar)
+        tvSelectionCount = findViewById(R.id.tvSelectionCount)
+        btnBatchMerge = findViewById(R.id.btnBatchMerge)
+        btnBatchPin = findViewById(R.id.btnBatchPin)
+        btnBatchMerge.text = "合并复制"
 
         adapter = HistoryAdapter(
             onClick = { item -> copyToSystem(item) },
-            onLongClick = { item -> showItemMenu(item) }
+            onLongClick = { item -> showItemMenu(item) },
+            onSelectionChanged = { updateSelectionUi() }
         )
         val recyclerView = findViewById<RecyclerView>(R.id.recycler)
         recyclerView.apply {
@@ -146,11 +156,19 @@ class MainActivity : AppCompatActivity() {
             onDelete = { item -> confirmDeleteItem(item) }
         )
 
+        findViewById<View>(R.id.btnSelectionClear).setOnClickListener { adapter.clearSelection() }
+        findViewById<View>(R.id.btnSelectAll).setOnClickListener { adapter.selectAllVisible() }
+        btnBatchMerge.setOnClickListener { copyMergedSelection() }
+        btnBatchPin.setOnClickListener { togglePinSelection() }
+        findViewById<View>(R.id.btnBatchDelete).setOnClickListener { confirmDeleteSelection() }
+        updateSelectionUi()
+
         lifecycleScope.launch {
             repo.clips.collectLatest { list ->
                 // 撤销窗口内的待删条目即使被 flow 重新下发也不再显示
                 val pendingId = pendingDelete?.first?.id
                 allClips = if (pendingId == null) list else list.filter { it.id != pendingId }
+                adapter.pruneSelection(allClips)
                 applyFilter()
                 refreshStorage()   // 增删记录后同步刷新占用统计
             }
@@ -481,6 +499,65 @@ class MainActivity : AppCompatActivity() {
             return
         }
         Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show()
+    }
+
+    /** 多选操作栏与当前完整列表保持同步；搜索隐藏的记录也计入已选数量。 */
+    private fun updateSelectionUi() {
+        val selected = adapter.selectedItems(allClips)
+        selectionBar.visibility = if (selected.isEmpty()) View.GONE else View.VISIBLE
+        tvSelectionCount.text = "已选 ${selected.size} 项"
+        btnBatchPin.text = if (selected.isNotEmpty() && selected.all { it.favorite }) "取消置顶" else "置顶"
+    }
+
+    /** 主界面持有自身焦点，合并后先复制到系统剪贴板，由用户到目标输入框粘贴。 */
+    private fun copyMergedSelection() {
+        val selected = adapter.selectedItems(allClips)
+        if (selected.isEmpty()) return
+        if (selected.any { it.type != ClipType.TEXT }) {
+            Toast.makeText(this, "合并复制仅支持文字记录，请取消选择媒体或文件", Toast.LENGTH_LONG).show()
+            return
+        }
+        val merged = selected.joinToString("\n") { it.text.orEmpty() }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("clipditto", merged))
+        Toast.makeText(this, "已按选择顺序合并复制 ${selected.size} 条文字", Toast.LENGTH_SHORT).show()
+        adapter.clearSelection()
+    }
+
+    /** 全部已置顶时执行取消置顶，否则把所选记录统一置顶。 */
+    private fun togglePinSelection() {
+        val selected = adapter.selectedItems(allClips)
+        if (selected.isEmpty()) return
+        val unpin = selected.all { it.favorite }
+        adapter.clearSelection()
+        lifecycleScope.launch {
+            repo.setFavorite(selected, !unpin)
+            Toast.makeText(
+                this@MainActivity,
+                if (unpin) "已取消置顶 ${selected.size} 条" else "已置顶 ${selected.size} 条",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun confirmDeleteSelection() {
+        val selected = adapter.selectedItems(allClips)
+        if (selected.isEmpty()) return
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("批量删除")
+            .setMessage("删除选中的 ${selected.size} 条记录？媒体文件也会一并删除，且不可恢复。")
+            .setPositiveButton("删除") { _, _ ->
+                flushPendingDelete()
+                adapter.clearSelection()
+                lifecycleScope.launch {
+                    repo.delete(selected)
+                    Toast.makeText(this@MainActivity, "已删除 ${selected.size} 条", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+        dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)
+            ?.setTextColor(getColor(R.color.danger))
     }
 
     /** 长按记录弹出底部菜单：详情 / 收藏置顶 / 删除 */

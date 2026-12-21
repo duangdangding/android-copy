@@ -107,6 +107,12 @@
         android:textSize="14sp"
         app:layout_constraintTop_toBottomOf="@+id/header" />
 
+    <include
+        layout="@layout/view_selection_bar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        app:layout_constraintTop_toBottomOf="@+id/etSearch" />
+
     <TextView
         android:id="@+id/tvEmpty"
         android:layout_width="match_parent"
@@ -118,7 +124,7 @@
         android:text="暂无剪贴板记录\n复制任意内容后会出现在这里"
         android:textColor="@color/text_hint"
         app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintTop_toBottomOf="@+id/etSearch" />
+        app:layout_constraintTop_toBottomOf="@+id/selectionBar" />
 
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/recycler"
@@ -127,5 +133,5 @@
         android:padding="8dp"
         android:clipToPadding="false"
         app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintTop_toBottomOf="@+id/etSearch" />
+        app:layout_constraintTop_toBottomOf="@+id/selectionBar" />
 </androidx.constraintlayout.widget.ConstraintLayout>

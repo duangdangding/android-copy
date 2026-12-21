@@ -50,6 +50,12 @@ interface ClipDao {
     @Query("DELETE FROM clips WHERE id = :id")
     suspend fun deleteById(id: Long)
 
+    @Query("DELETE FROM clips WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
+
+    @Query("UPDATE clips SET favorite = :favorite WHERE id IN (:ids)")
+    suspend fun setFavorite(ids: List<Long>, favorite: Boolean)
+
     @Query("DELETE FROM clips WHERE timestamp BETWEEN :start AND :end")
     suspend fun deleteBetween(start: Long, end: Long)
 

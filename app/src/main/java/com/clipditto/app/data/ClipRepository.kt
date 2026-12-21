@@ -81,6 +81,12 @@ class ClipRepository(private val context: Context) {
     /** 收藏/取消收藏 */
     suspend fun toggleFavorite(item: ClipItem) = dao.update(item.copy(favorite = !item.favorite))
 
+    /** 批量设置收藏置顶状态。 */
+    suspend fun setFavorite(items: List<ClipItem>, favorite: Boolean) {
+        if (items.isEmpty()) return
+        dao.setFavorite(items.map { it.id }, favorite)
+    }
+
     /** 读取记录数量上限设置，0 = 不限制 */
     fun getMaxRecords(): Int =
         context.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -98,6 +104,13 @@ class ClipRepository(private val context: Context) {
     suspend fun delete(item: ClipItem) = withContext(Dispatchers.IO) {
         item.filePath?.let { MediaFiles.delete(context, it) }
         dao.deleteById(item.id)
+    }
+
+    /** 批量删除记录，并同步清理所有关联媒体文件。 */
+    suspend fun delete(items: List<ClipItem>) = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext
+        items.forEach { item -> item.filePath?.let { MediaFiles.delete(context, it) } }
+        dao.deleteByIds(items.map { it.id })
     }
 
     /** 时间段内的收藏记录数 */

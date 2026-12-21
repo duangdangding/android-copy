@@ -768,6 +768,7 @@ class ClipboardService : Service() {
         val adapter = HistoryAdapter(
             onClick = { item -> onItemPicked(item) },
             onLongClick = { item -> showPanelItemMenu(item) },
+            onSelectionChanged = { updatePanelSelectionUi() },
             // 点「打开」跳浏览器后自动收起面板
             onOpenUrl = { hidePanel() }
         )
@@ -791,6 +792,12 @@ class ClipboardService : Service() {
             },
             onDelete = { item -> showPanelDeleteConfirm(item) }
         )
+
+        view.findViewById<View>(R.id.btnSelectionClear).setOnClickListener { adapter.clearSelection() }
+        view.findViewById<View>(R.id.btnSelectAll).setOnClickListener { adapter.selectAllVisible() }
+        view.findViewById<View>(R.id.btnBatchMerge).setOnClickListener { pasteMergedSelection() }
+        view.findViewById<View>(R.id.btnBatchPin).setOnClickListener { togglePinPanelSelection() }
+        view.findViewById<View>(R.id.btnBatchDelete).setOnClickListener { confirmDeletePanelSelection() }
 
         view.findViewById<ImageButton>(R.id.btnPanelClose).setOnClickListener { hidePanel() }
         view.findViewById<ImageButton>(R.id.btnPanelApp).setOnClickListener {
@@ -895,6 +902,7 @@ class ClipboardService : Service() {
         panelFlowJob = scope.launch {
             repo.clips.collectLatest { list ->
                 panelFullList = list
+                panelAdapter?.pruneSelection(list)
                 applyPanelFilter()
             }
         }
@@ -971,6 +979,87 @@ class ClipboardService : Service() {
         panelEmptyView?.apply {
             text = if (panelQuery.isBlank()) "暂无记录" else "没有匹配「$panelQuery」的记录"
             visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+        }
+    }
+
+    /** 刷新悬浮面板的多选操作栏。 */
+    private fun updatePanelSelectionUi() {
+        val view = panelView ?: return
+        val selected = panelAdapter?.selectedItems(panelFullList).orEmpty()
+        view.findViewById<View>(R.id.selectionBar).visibility =
+            if (selected.isEmpty()) View.GONE else View.VISIBLE
+        view.findViewById<TextView>(R.id.tvSelectionCount).text = "已选 ${selected.size} 项"
+        view.findViewById<Button>(R.id.btnBatchPin).text =
+            if (selected.isNotEmpty() && selected.all { it.favorite }) "取消置顶" else "置顶"
+    }
+
+    /** 按勾选顺序用换行拼接文字，并复用单条记录的无障碍直贴链路。 */
+    private fun pasteMergedSelection() {
+        if (com.clipditto.app.util.AppLockManager.isLocked(this)) {
+            hidePanel()
+            com.clipditto.app.ui.LockScreenActivity.startUnlockForPanel(this)
+            return
+        }
+        val selected = panelAdapter?.selectedItems(panelFullList).orEmpty()
+        if (selected.isEmpty()) return
+        if (selected.any { it.type != ClipType.TEXT }) {
+            Toast.makeText(this, "合并粘贴仅支持文字记录，请取消选择媒体或文件", Toast.LENGTH_LONG).show()
+            return
+        }
+        val merged = selected.joinToString("\n") { it.text.orEmpty() }
+        panelAdapter?.clearSelection()
+        pasteText(merged)
+    }
+
+    /** 全部已置顶时执行取消置顶，否则把所选记录统一置顶。 */
+    private fun togglePinPanelSelection() {
+        val selected = panelAdapter?.selectedItems(panelFullList).orEmpty()
+        if (selected.isEmpty()) return
+        val unpin = selected.all { it.favorite }
+        panelAdapter?.clearSelection()
+        scope.launch {
+            repo.setFavorite(selected, !unpin)
+            withContext(Dispatchers.Main) {
+                Toast.makeText(
+                    this@ClipboardService,
+                    if (unpin) "已取消置顶 ${selected.size} 条" else "已置顶 ${selected.size} 条",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    /** 批量删除需明确确认；媒体文件随记录一并清理。 */
+    private fun confirmDeletePanelSelection() {
+        val selected = panelAdapter?.selectedItems(panelFullList).orEmpty()
+        if (selected.isEmpty()) return
+        runCatching {
+            val themedCtx = ContextThemeWrapper(this, R.style.Theme_ClipDitto)
+            val dialog = MaterialAlertDialogBuilder(themedCtx)
+                .setTitle("批量删除")
+                .setMessage("删除选中的 ${selected.size} 条记录？媒体文件也会一并删除，且不可恢复。")
+                .setPositiveButton("删除") { _, _ ->
+                    panelAdapter?.clearSelection()
+                    scope.launch {
+                        repo.delete(selected)
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(
+                                this@ClipboardService,
+                                "已删除 ${selected.size} 条",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .create()
+            dialog.window?.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+            dialog.show()
+            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)
+                ?.setTextColor(themedCtx.getColor(R.color.danger))
+        }.onFailure {
+            Log.e(TAG, "面板批量删除弹窗打开失败", it)
+            Toast.makeText(this, "删除弹窗打开失败，请稍后重试", Toast.LENGTH_LONG).show()
         }
     }
 
