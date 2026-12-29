@@ -299,9 +299,18 @@ class FileShareDiscovery(
     }
 
     private fun publish() {
-        _devices.value = synchronized(onlineDevices) {
+        val next = synchronized(onlineDevices) {
             onlineDevices.values.sortedBy { it.name }
         }
+        // 心跳只刷新 lastSeen，设备信息没变时不要通知 UI。否则每个信标都会触发
+        // RecyclerView 全量重绑，点击途中重绑可能吞掉本次点击，表现为要连点多次。
+        val previous = _devices.value
+        if (previous.size == next.size && previous.zip(next).all { (a, b) ->
+                a.deviceId == b.deviceId && a.name == b.name && a.model == b.model &&
+                    a.host == b.host && a.port == b.port && a.legacy == b.legacy
+            }
+        ) return
+        _devices.value = next
     }
 
     // ---------------- 网络工具 ----------------
