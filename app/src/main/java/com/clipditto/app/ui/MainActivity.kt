@@ -591,7 +591,7 @@ class MainActivity : AppCompatActivity() {
             confirmDeleteItem(item)
         }
         sheet.setContentView(view)
-        sheet.show()
+        sheet.showExpanded()
     }
 
     /** 详情底部弹窗：显示完整内容（长文本内部滚动、可选择复制），

@@ -48,6 +48,7 @@ import com.clipditto.app.ui.HistoryAdapter
 import com.clipditto.app.ui.ItemActionButtons
 import com.clipditto.app.ui.MainActivity
 import com.clipditto.app.ui.SwipeActions
+import com.clipditto.app.ui.showExpanded
 import com.clipditto.app.util.AppSettings
 import com.clipditto.app.util.CustomBackground
 import com.clipditto.app.util.FuzzySearch
@@ -1247,7 +1248,7 @@ class ClipboardService : Service() {
                 showPanelDeleteConfirm(item)
             }
             sheet.setContentView(view)
-            sheet.show()
+            sheet.showExpanded()
         }.onFailure {
             Log.e(TAG, "面板菜单弹窗打开失败", it)
             Toast.makeText(
