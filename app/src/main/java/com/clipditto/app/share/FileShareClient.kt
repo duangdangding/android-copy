@@ -130,6 +130,7 @@ class FileShareClient(private val lanSettings: LanSettings) {
      * 发送一个文件。成功正常返回，失败抛 [FsSendException]。
      * @param size 文件准确大小（固定长度传输，接收方据此校验完整性）
      * @param batchId 批量清单 id（对方已勾选，免确认）；null 表示逐文件发送
+     * @param onProgress 当前文件已发送字节数 / 总字节数（IO 线程回调，最多每 100ms 一次）
      * @param openStream 打开文件内容流的工厂（可能被调用两次：/fs/send 404 降级 /recv 时）
      */
     fun send(
@@ -139,15 +140,16 @@ class FileShareClient(private val lanSettings: LanSettings) {
         mime: String?,
         size: Long,
         batchId: String? = null,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
         openStream: () -> InputStream?
     ) {
         when (probeProtocol(host, port)) {
-            Protocol.RECV -> sendRecv(host, port, fileName, size, batchId, openStream)
+            Protocol.RECV -> sendRecv(host, port, fileName, size, batchId, onProgress, openStream)
             else -> try {
-                sendFs(host, port, fileName, mime, size, batchId, openStream)
+                sendFs(host, port, fileName, mime, size, batchId, onProgress, openStream)
             } catch (e: RouteNotFoundException) {
                 // 对方没有 /fs/send（PC 端/旧版）：降级走 /recv
-                sendRecv(host, port, fileName, size, batchId, openStream)
+                sendRecv(host, port, fileName, size, batchId, onProgress, openStream)
             }
         }
     }
@@ -184,7 +186,9 @@ class FileShareClient(private val lanSettings: LanSettings) {
 
     private fun sendFs(
         host: String, port: Int, fileName: String, mime: String?,
-        size: Long, batchId: String?, openStream: () -> InputStream?
+        size: Long, batchId: String?,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+        openStream: () -> InputStream?
     ) {
         val conn = URL("http://${bracket(host)}:$port/fs/send")
             .openConnection() as HttpURLConnection
@@ -194,7 +198,7 @@ class FileShareClient(private val lanSettings: LanSettings) {
         mime?.let { conn.setRequestProperty("X-Mime", URLEncoder.encode(it, "UTF-8")) }
         batchId?.let { conn.setRequestProperty("X-Batch-Id", it) }
         try {
-            when (val code = postFile(conn, size, openStream)) {
+            when (val code = postFile(conn, size, onProgress, openStream)) {
                 200 -> return
                 403 -> throw FsSendException("对方未开启接收")
                 404 -> throw RouteNotFoundException()
@@ -213,7 +217,9 @@ class FileShareClient(private val lanSettings: LanSettings) {
 
     private fun sendRecv(
         host: String, port: Int, fileName: String,
-        size: Long, batchId: String?, openStream: () -> InputStream?
+        size: Long, batchId: String?,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+        openStream: () -> InputStream?
     ) {
         val q = "name=${URLEncoder.encode(fileName, "UTF-8")}&size=$size"
         val conn = URL("http://${bracket(host)}:$port/recv?$q")
@@ -222,7 +228,7 @@ class FileShareClient(private val lanSettings: LanSettings) {
         conn.readTimeout = 75_000
         batchId?.let { conn.setRequestProperty("X-Batch-Id", it) }
         try {
-            when (val code = postFile(conn, size, openStream)) {
+            when (val code = postFile(conn, size, onProgress, openStream)) {
                 200 -> return
                 400 -> throw FsSendException("请求格式错误")
                 403 -> throw FsSendException("对方拒收")
@@ -245,6 +251,7 @@ class FileShareClient(private val lanSettings: LanSettings) {
     private fun postFile(
         conn: HttpURLConnection,
         size: Long,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
         openStream: () -> InputStream?
     ): Int {
         throwIfCancelled()
@@ -261,8 +268,20 @@ class FileShareClient(private val lanSettings: LanSettings) {
         )
         conn.setRequestProperty("X-File-Size", size.toString())
 
+        var sent = 0L
+        var lastEmit = 0L
+        fun emitProgress(force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            // 限制回调频率，避免小文件/高速网络下频繁切换主线程刷新界面
+            if (force || now - lastEmit >= 100L) {
+                onProgress(sent, size)
+                lastEmit = now
+            }
+        }
+
         val input = openStream() ?: throw FsSendException("无法读取文件内容")
         activeConn = conn
+        emitProgress(force = true)
         try {
             conn.outputStream.use { out ->
                 input.use { ins ->
@@ -273,7 +292,11 @@ class FileShareClient(private val lanSettings: LanSettings) {
                         val n = ins.read(buf)
                         if (n < 0) break
                         out.write(buf, 0, n)
+                        sent += n
+                        emitProgress()
                     }
+                    // 高速传输的最后一块可能距上次回调不足 100ms，结束必须补一帧
+                    emitProgress(force = true)
                 }
             }
         } catch (e: SocketTimeoutException) {

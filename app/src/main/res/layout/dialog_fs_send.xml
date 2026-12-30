@@ -88,6 +88,15 @@
             android:textStyle="bold" />
     </LinearLayout>
 
+    <TextView
+        android:id="@+id/tvSendProgress"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="等待发送"
+        android:textColor="@color/text_secondary"
+        android:textSize="12sp" />
+
     <!-- 本次要发送的文件列表（每个文件一行：状态图标 + 文件名） -->
     <ScrollView
         android:id="@+id/sendFileScroll"

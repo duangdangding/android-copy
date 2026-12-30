@@ -712,11 +712,13 @@ class FileShareActivity : AppCompatActivity() {
     private fun sendFiles(uris: List<Uri>, host: String, port: Int) {
         val view = LayoutInflater.from(this).inflate(R.layout.dialog_fs_send, null)
         val progressBar = view.findViewById<ProgressBar>(R.id.progressSend).apply {
-            max = uris.size
+            // 进度条表示当前文件的字节进度；tvSendCount 单独表示已完成文件数
+            max = 100
             progress = 0
         }
         val tvFile = view.findViewById<TextView>(R.id.tvSendFile)
         val tvCount = view.findViewById<TextView>(R.id.tvSendCount)
+        val tvProgress = view.findViewById<TextView>(R.id.tvSendProgress)
         val btnCancel = view.findViewById<Button>(R.id.btnSendCancel)
         val scroll = view.findViewById<ScrollView>(R.id.sendFileScroll)
         val fileList = view.findViewById<LinearLayout>(R.id.sendFileList)
@@ -789,7 +791,6 @@ class FileShareActivity : AppCompatActivity() {
             var done = 0
             fun bump() {
                 done++
-                progressBar.progress = done
                 tvCount.text = "$done/${uris.size}"
             }
 
@@ -874,11 +875,32 @@ class FileShareActivity : AppCompatActivity() {
             for (i in sendIdx) {
                 val meta = metas[i]!!
                 tvFile.text = meta.name
+                tvProgress.text = "0 B / ${FileShareManager.formatSize(meta.size)}（0%）"
+                progressBar.progress = 0
                 rows[i].icon.text = "⟳"
                 rows[i].icon.setTextColor(accentColor)
                 val err = withContext(Dispatchers.IO) {
                     runCatching {
-                        client.send(host, port, meta.name, meta.mime, meta.size, batchId) {
+                        client.send(
+                            host, port, meta.name, meta.mime, meta.size, batchId,
+                            onProgress = { sent, total ->
+                                runOnUiThread {
+                                    if (isFinishing || isDestroyed || !dialog.isShowing) {
+                                        return@runOnUiThread
+                                    }
+                                    val safeSent = sent.coerceIn(0L, total)
+                                    val pct = if (total > 0) {
+                                        (safeSent.toDouble() * 100 / total).toInt()
+                                    } else {
+                                        0
+                                    }
+                                    progressBar.progress = pct
+                                    tvProgress.text =
+                                        "${FileShareManager.formatSize(safeSent)} / " +
+                                        "${FileShareManager.formatSize(total)}（$pct%）"
+                                }
+                            }
+                        ) {
                             meta.tmpFile?.inputStream()
                                 ?: contentResolver.openInputStream(uris[i])
                         }
